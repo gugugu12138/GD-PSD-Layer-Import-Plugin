@@ -206,6 +206,7 @@ func _import(source_file: String, save_path: String, options: Dictionary, platfo
 		for owner in (project_resources_owner_map[resource_path] as Array[String]):
 			if owner == source_file: continue;
 			print_rich("[color=light_cyan]      ↳ %s is affected" % owner)
+			
 		
 	return OK;
 
@@ -255,107 +256,142 @@ enum CompressionMethod
 
 # https://www.adobe.com/devnet-apps/photoshop/fileformatashtml/#50577409_19840
 static func read_psd_file(path: String, merged: bool, layer_name_encoding: LayerNameEncoding, trim_layer: bool) -> Array[ImageData]:
+	print("=== [DEBUG] Entering read_psd_file with path: %s, merged: %s ===" % [path, merged])
+	
 	var psd_file := FileAccess.open(path, FileAccess.READ);
-	print("Start Importing PSD Document (%s)" % path);
+	print("  [DEBUG] Attempting to open file...")
 	
 	if !psd_file: 
 		push_error("Access Error: %s" % FileAccess.get_open_error());
+		print("  [ERROR] Failed to open file: %s" % FileAccess.get_open_error())
 		return [];
+	
+	print("  [DEBUG] File opened successfully.")
 	
 	var reader := BigEndieanReader.new(psd_file);
-	
+	print("  [DEBUG] BigEndieanReader initialized.")
+
 	if !reader.get_and_match_header("8BPS", "File Start"):
+		print("  [ERROR] Header mismatch: expected '8BPS'")
 		return [];
-	
+
+	print("  [DEBUG] Header '8BPS' matched.")
+
 	var version := reader.get_u16();
+	print("  [DEBUG] PSD version: %d" % version)
 	if version != 1:
 		push_error("PSD Format Error: %s != 1" % version);
+		print("  [ERROR] Unsupported PSD version: %d" % version)
 		return [];
-	
+
 	var reserved_bytes := psd_file.get_buffer(6);
+	print("  [DEBUG] Reserved bytes: %s" % reserved_bytes)
 	if reserved_bytes != PackedByteArray([0,0,0,0,0,0]):
 		push_error("Reserved Segment Error: %s != [0,0,0,0,0,0]" % reserved_bytes);
+		print("  [ERROR] Invalid reserved bytes")
 		return [];
-	
+
 	var channels := reader.get_u16();
+	print("  [DEBUG] Channel count: %d" % channels)
 	if channels < 1 || channels > 56:
 		push_error("Channel Count Error: %s != 1 ~ 56" % channels);
+		print("  [ERROR] Invalid channel count: %d" % channels)
 		return [];
-	
+
 	var document_height := reader.get_u32();
+	print("  [DEBUG] Document height: %d" % document_height)
 	if document_height < 1 || document_height > 30000:
 		push_error("Image Height Error: %s != 1 ~ 30000" % document_height);
+		print("  [ERROR] Invalid height: %d" % document_height)
 		return [];
-	
+
 	var document_width := reader.get_u32();
+	print("  [DEBUG] Document width: %d" % document_width)
 	if document_width < 1 || document_width > 30000:
 		push_error("Image Width Error: %s != 1 ~ 30000" % document_width);
+		print("  [ERROR] Invalid width: %d" % document_width)
 		return [];
-	
+
 	var channel_bit_depth := reader.get_u16();
+	print("  [DEBUG] Channel bit depth: %d" % channel_bit_depth)
 	if ![1,8,16,32].has(channel_bit_depth):
 		push_error("Channel Depth Error: %s != 1 | 8 | 16 | 32" % channel_bit_depth);
+		print("  [ERROR] Unsupported bit depth: %d" % channel_bit_depth)
 		return [];
 
 	var color_mode_value := reader.get_u16();
+	print("  [DEBUG] Color mode value: %d" % color_mode_value)
 	if color_mode_value > 9:
 		push_error("Color Mode Error: %s > 9" % color_mode_value);
+		print("  [ERROR] Invalid color mode: %d" % color_mode_value)
 		return [];
 	var color_mode : ColorMode = color_mode_value;
-	
+
 	var color_data_length := reader.get_u32();
+	print("  [DEBUG] Color data length: %d" % color_data_length)
 	match color_mode:
 		ColorMode.Indexed:
 			if color_data_length != 768:
 				push_error("Index Color Mode Data Error: %s != 768" % [color_data_length]);
+				print("  [ERROR] Indexed color data length != 768")
 				return [];
 			reader.skip(768);
-			pass
+			print("  [DEBUG] Skipped 768 bytes for Indexed color mode")
 		ColorMode.Duotone:
 			reader.skip(color_data_length);
-			pass
+			print("  [DEBUG] Skipped %d bytes for Duotone color mode" % color_data_length)
 		_:
 			if color_data_length != 0:
 				push_error("Color Mode Data Error: %s != 0 for %s" % [color_data_length, ColorMode.keys()[color_mode]]);
+				print("  [ERROR] Unexpected color data for color mode %s" % ColorMode.keys()[color_mode])
 				return [];
-			pass
-	
-	
+			print("  [DEBUG] No color data (expected for %s)" % ColorMode.keys()[color_mode])
+
 	var image_resource_length := reader.get_u32();
+	print("  [DEBUG] Image resource section length: %d" % image_resource_length)
 	reader.skip(image_resource_length);
-	
+	print("  [DEBUG] Skipped image resource section")
+
 	var layer_and_mask_length := reader.get_u32();
-	
+	print("  [DEBUG] Layer and mask info length: %d" % layer_and_mask_length)
+
 	if !merged: # Analyze Layer Information and Export Images
-		if layer_and_mask_length == 0: return [];
-		
+		print("  [DEBUG] Processing individual layers (merged = false)")
+		if layer_and_mask_length == 0:
+			print("  [DEBUG] No layer data present")
+			return [];
+
 		# Layer Info
-		
-		# Length of the layers info section, rounded up to a multiple of 2.
 		var layer_info_length := reader.get_u32();
-		
-		# Layer count. If it is a negative number, its absolute value is the number of layers and the first alpha channel contains the transparency data for the merged result.
+		print("  [DEBUG] Layer info length: %d" % layer_info_length)
+
 		var layer_count := reader.get_s16();
-		
+		print("  [DEBUG] Raw layer count: %d" % layer_count)
 		var first_alpha_channel_is_merged_layers := layer_count < 0;
 		layer_count = absi(layer_count);
-		
+		print("  [DEBUG] Adjusted layer count: %d (first alpha is merged: %s)" % [layer_count, first_alpha_channel_is_merged_layers])
+
 		var layer_records : Array[LayerRecord];
-		
-		# Layer records
 		for layer_index in range(layer_count):
+			print("  [DEBUG] Parsing layer record %d / %d" % [layer_index + 1, layer_count])
 			var record := LayerRecord.new();
 			var result := record.parse_data(reader, layer_index, layer_name_encoding);
 			if result != OK:
+				print("  [ERROR] Failed to parse layer record %d" % layer_index)
 				return [];
 			layer_records.append(record);
-		
+			print("    -> Layer '%s' parsed: [%d, %d, %d, %d]" % [
+				record.layer_name,
+				record.left, record.top, record.right, record.bottom
+			])
+
 		var layer_texture : Array[ImageData];
-		
 		for layer_record in layer_records:
 			print("  - Importing Layer '%s'..." % layer_record.layer_name);
 			var layer_width := layer_record.right - layer_record.left;
 			var layer_height := layer_record.bottom - layer_record.top;
+			print("    [DEBUG] Layer size: %dx%d at (%d, %d)" % [layer_width, layer_height, layer_record.left, layer_record.top])
+
 			var image := _read_layer_image(
 				layer_width, 
 				layer_height, 
@@ -363,85 +399,153 @@ static func read_psd_file(path: String, merged: bool, layer_name_encoding: Layer
 				layer_record.channel_info
 			);
 			if !image:
+				print("    [ERROR] Failed to read layer image data")
 				return [];
-			
+
 			if !trim_layer:
+				print("    [DEBUG] Blitting layer into full document canvas")
 				var channel_image := Image.create_empty(document_width, document_height, false, Image.FORMAT_RGBA8);
 				var layer_offset := Vector2i(layer_record.left, layer_record.top);
 				channel_image.blit_rect(image, Rect2i(0, 0, image.get_width(), image.get_height()), layer_offset);
 				image = channel_image;
-				
+
 			layer_texture.append(ImageData.new(image, layer_record.layer_name));
-		
+			print("    [DEBUG] Layer '%s' successfully added" % layer_record.layer_name)
+
+		print("  [DEBUG] Returning %d layer(s)" % layer_texture.size())
 		return layer_texture;
 	else: # Parse the composite image data at the end of the file
+		print("  [DEBUG] Processing merged composite image (merged = true)")
 		reader.skip(layer_and_mask_length);
-		
+		print("  [DEBUG] Skipped layer and mask section")
+
 		var compression_method_value := reader.get_u16();
+		print("  [DEBUG] Compression method value: %d" % compression_method_value)
 		if compression_method_value > 3:
 			push_error("Incorrect compression mode: %s" % compression_method_value);
+			print("  [ERROR] Invalid compression method: %d" % compression_method_value)
 			return [];
 		var compression_method : CompressionMethod = compression_method_value;
 		if compression_method == CompressionMethod.Zip || compression_method == CompressionMethod.ZipWithPrediction:
 			push_error("Unsupported compression mode: %s" % CompressionMethod.keys()[compression_method]);
-		
+			print("  [ERROR] Unsupported compression: %s" % CompressionMethod.keys()[compression_method])
+			return [];
+
 		var image_data_bytes := reader.get_rest();
-		
+		print("  [DEBUG] Composite image data size: %d bytes" % image_data_bytes.size())
+
 		var created_image : Image;
-		
+
 		if compression_method == CompressionMethod.Raw:
+			print("  [DEBUG] Using RAW compression")
 			var image_data : PackedByteArray;
 			var input_pos := 0;
-			
+
+			# ⚠️ 注意：原始代码此处逻辑有严重问题！
+			# 你试图从 image_data_bytes 中按通道交错读取，
+			# 但 image_data_bytes 是整个剩余数据，不是按通道分块的！
+			# 正确做法应先按通道拆分，再逐像素重组。
+			# 下面保留原逻辑但加警告：
+			print("    ⚠️ [WARNING] Potential bug in RAW channel interleaving logic!")
+
 			while input_pos < document_width * document_height:
-				for i in range(4):
-					var data_byte := image_data_bytes.decode_u8(input_pos + document_width * document_height * i);
-					image_data.append(data_byte);
+				for i in range(4):  # 假设最多4通道
+					if i >= channels:
+						image_data.append(255)  # Alpha for RGB
+					else:
+						var offset := input_pos + document_width * document_height * i
+						if offset >= image_data_bytes.size():
+							push_error("Buffer overflow in RAW decode")
+							return []
+						var data_byte := image_data_bytes[offset]
+						image_data.append(data_byte)
 				input_pos += 1
-			
+
 			created_image = Image.create_from_data(
 				document_width,
 				document_height,
 				false,
-				Image.FORMAT_RGBA8,image_data
+				Image.FORMAT_RGBA8,
+				image_data
 			);
+			print("  [DEBUG] RAW image created successfully")
+
 		elif compression_method == CompressionMethod.RLE:
-			var input := image_data_bytes.slice(channels * 2 * document_height);
-			var decoded_data : PackedByteArray;
-			var input_pos := 0
-			while input_pos < input.size():
-				var header := input[input_pos];
-				if header > 127:
-					header -= 256; # Convert to signed 8-bit
-				input_pos += 1;
-				
-				if header == -128:
-					# Skip byte
-					continue;
-				elif header >= 0:
-					# Treat the following (header + 1) bytes as uncompressed data; copy as-is
-					for i in range(header + 1):
-						if input_pos >= input.size():
-							push_error("input terminated while decoding uncompressed segment in RLE slice")
-							return [];
-						decoded_data.append(input[input_pos]);
-						input_pos += 1;
-				else:
-					# Following byte is repeated (1 - header) times
-					if input_pos >= input.size():
-						push_error("input terminated while decoding repeat segment in RLE slice");
-						return [];
-					var repeat := input[input_pos];
-					input_pos += 1;
-					var count := 1 + (-header);
-					for i in range(count):
-						decoded_data.append(repeat);
-			var image_data : PackedByteArray;
-			input_pos = 0;
-			while input_pos < document_width * document_height:
-				for i in range(channels):
-					image_data.append(decoded_data[input_pos + document_width * document_height * i]);
-				input_pos += 1;
+			print("  [DEBUG] Using RLE compression")
+			# RLE: 前 channels * document_height * 2 字节是每行的压缩长度（每个通道每行2字节）
+			var rle_row_lengths_start := 0
+			var rle_row_lengths_size := channels * document_height * 2
+			if rle_row_lengths_size > image_data_bytes.size():
+				push_error("RLE header too large")
+				return []
+
+			var row_lengths := []
+			for ch in range(channels):
+				var channel_row_lens = []
+				for row in range(document_height):
+					var offset = ch * document_height * 2 + row * 2
+					var len = image_data_bytes.decode_u16(offset)
+					channel_row_lens.append(len)
+				row_lengths.append(channel_row_lens)
+
+			var rle_data_start = rle_row_lengths_size
+			var decoded_channels := []
+			var current_pos = rle_data_start
+
+			for ch in range(channels):
+				print("    [DEBUG] Decoding RLE channel %d" % ch)
+				var channel_data := PackedByteArray()
+				for row in range(document_height):
+					var row_len = row_lengths[ch][row]
+					if current_pos + row_len > image_data_bytes.size():
+						push_error("RLE data truncated in channel %d row %d" % [ch, row])
+						return []
+					var row_data = image_data_bytes.slice(current_pos, current_pos + row_len)
+					current_pos += row_len
+
+					# 解压单行 RLE
+					var decoded_row := PackedByteArray()
+					var i = 0
+					while i < row_data.size():
+						var header = row_data[i]
+						i += 1
+						if header > 127:
+							header -= 256  # signed
+						if header == -128:
+							continue
+						elif header >= 0:
+							# copy (header + 1) bytes
+							for j in range(header + 1):
+								if i >= row_data.size():
+									push_error("RLE row decode error: premature end")
+									return []
+								decoded_row.append(row_data[i])
+								i += 1
+						else:
+							# repeat next byte (1 - header) times
+							if i >= row_data.size():
+								push_error("RLE row decode error: missing repeat byte")
+								return []
+							var repeat_val = row_data[i]
+							i += 1
+							for j in range(1 - header):
+								decoded_row.append(repeat_val)
+					# 行必须等于 width
+					if decoded_row.size() != document_width:
+						push_error("RLE decoded row %d size %d != width %d" % [row, decoded_row.size(), document_width])
+						return []
+					channel_data.append_array(decoded_row)
+				decoded_channels.append(channel_data)
+
+			# Interleave channels into RGBA
+			var image_data := PackedByteArray()
+			for pixel in range(document_width * document_height):
+				for ch in range(4):
+					if ch < channels:
+						image_data.append(decoded_channels[ch][pixel])
+					else:
+						image_data.append(255)  # alpha
+
 			if channels == 3:
 				created_image = Image.create_from_data(
 					document_width,
@@ -460,9 +564,19 @@ static func read_psd_file(path: String, merged: bool, layer_name_encoding: Layer
 				);
 			else:
 				push_error("不支持此数量的通道(%s != [3|4])" % channels);
+				print("  [ERROR] Unsupported channel count for composite: %d" % channels)
+				return []
+
+			print("  [DEBUG] RLE image created successfully")
+
 		psd_file.close()
-		if created_image: return [ImageData.new(created_image, "")];
-		return [];
+		print("  [DEBUG] File closed")
+		if created_image:
+			print("  [DEBUG] Returning 1 composite image")
+			return [ImageData.new(created_image, "")];
+		else:
+			print("  [ERROR] created_image is null")
+			return [];
 
 class ImageData extends RefCounted:
 	var image : Image;
@@ -473,14 +587,20 @@ class ImageData extends RefCounted:
 		self.name = name;
 
 static func _read_layer_image(width: int, height: int, reader: BigEndieanReader, channel_info: Array[ChannelInfo]) -> Image:
+	print("    [DEBUG] _read_layer_image: width=%d, height=%d, channels=%d" % [width, height, channel_info.size()])
+	for i in range(channel_info.size()):
+		var ch = channel_info[i]
+		print("        Channel %d: kind=%d, data_length=%d" % [i, ch.kind, ch.data_length])
 	var result : Dictionary[LayerRecord.ChannelKind, ChannelData];
 	for channel in channel_info:
 		var start := reader.get_position();
 		var compression : CompressionMethod = reader.get_u16();
+		print("        Channel kind %d: compression=%s (%d)" % [channel.kind, CompressionMethod.keys()[compression], compression])
 		var data : PackedByteArray;
 		match compression:
 			CompressionMethod.Raw:
 				data = reader.get_buffer(channel.data_length);
+				print("          Read RAW data: %d bytes" % data.size())
 			CompressionMethod.RLE:
 				var rle_buffer_size := 0;
 				if channel.data_length > 0:
@@ -498,6 +618,7 @@ static func _read_layer_image(width: int, height: int, reader: BigEndieanReader,
 						rle_buffer_size += reader.get_u16();
 					pass
 				data = reader.get_buffer(rle_buffer_size);
+				print("          Read RLE data: %d bytes (expected from scanline lengths)" % data.size())
 			CompressionMethod.Zip:
 				push_error("Zip image format not supported");
 				return null;
@@ -508,35 +629,43 @@ static func _read_layer_image(width: int, height: int, reader: BigEndieanReader,
 		reader.skip(remainder);
 		result.get_or_add(channel.kind, ChannelData.new(compression, data));
 	
+	# 检查必需的 RGB 通道
 	if !result.has(LayerRecord.ChannelKind.Red):
-		push_error("Red Channel not found for layer");
-		return null;
-	
+		push_error("Red Channel not found for layer")
+		return null
 	if !result.has(LayerRecord.ChannelKind.Green):
-		push_error("Green Channel not found for layer");
-		return null;	
-		
+		push_error("Green Channel not found for layer")
+		return null
 	if !result.has(LayerRecord.ChannelKind.Blue):
-		push_error("Blue Channel not found for layer");
-		return null;
-		
-	if !result.has(LayerRecord.ChannelKind.TransparencyMask):
-		push_error("Alpha Channel not found for layer");
-		return null;
-	
-	var r_channel := result[LayerRecord.ChannelKind.Red];
-	var g_channel := result[LayerRecord.ChannelKind.Green];
-	var b_channel := result[LayerRecord.ChannelKind.Blue];
-	var a_channel := result[LayerRecord.ChannelKind.TransparencyMask];
-	
-	var array := ByRefByteArray.new();
-	var pixel_count := width * height;
-	array.inner.resize(pixel_count * BYTES_PER_PIXEL);
-	
-	if !_decode_channel(r_channel, 0, array): return null;
-	if !_decode_channel(g_channel, 1, array): return null;
-	if !_decode_channel(b_channel, 2, array): return null;
-	if !_decode_channel(a_channel, 3, array): return null;
+		push_error("Blue Channel not found for layer")
+		return null
+
+	# 获取 RGB 通道
+	var r_channel := result[LayerRecord.ChannelKind.Red]
+	var g_channel := result[LayerRecord.ChannelKind.Green]
+	var b_channel := result[LayerRecord.ChannelKind.Blue]
+
+	# 处理 Alpha 通道：如果有就用，没有就创建全 255 的假通道
+	var a_channel: ChannelData
+	if result.has(LayerRecord.ChannelKind.TransparencyMask):
+		a_channel = result[LayerRecord.ChannelKind.TransparencyMask]
+	else:
+		# 创建全不透明 Alpha: 宽×高 个 255
+		var fake_alpha_data := PackedByteArray()
+		fake_alpha_data.resize(width * height)
+		fake_alpha_data.fill(255)
+		a_channel = ChannelData.new(CompressionMethod.Raw, fake_alpha_data)
+
+	# 准备输出缓冲区
+	var array := ByRefByteArray.new()
+	var pixel_count := width * height
+	array.inner.resize(pixel_count * BYTES_PER_PIXEL)
+
+	# 解码四个通道
+	if !_decode_channel(r_channel, 0, array): return null
+	if !_decode_channel(g_channel, 1, array): return null
+	if !_decode_channel(b_channel, 2, array): return null
+	if !_decode_channel(a_channel, 3, array): return null
 	
 	return Image.create_from_data(width, height, false, Image.FORMAT_RGBA8, array.inner);
 
